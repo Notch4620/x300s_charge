@@ -1,0 +1,7 @@
+id=x300s_charge
+name=X300s 充电管家（专属）
+version=v1.3.1
+versionCode=10301
+author=Jarvis for XHR
+description=只为 vivo X300s(V2548A) 写的中文充电控制模块：两种主模式 5=无散热器(40W，原厂温度墙 38/40/42℃阶梯+45℃硬停) 与 7=散热器满血(90W/26A 封顶，阶梯 41/43/44℃+45℃硬停)，另有 1=低温15W、4=原厂、6=自定义；单次充电上限 80%；运行时探测节点并回读校验，退出/卸载/被杀自动还原；不做温度伪装、不停系统温控。自带 WebUI（实时/均值/峰值三条功率曲线、诊断、一键上传日志）。先停用旧版 iQOO 充电模块再用。
+updateJson=https://raw.githubusercontent.com/Notch4620/x300s_charge/main/update.json
