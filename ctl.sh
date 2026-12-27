@@ -2,7 +2,7 @@
 # ============================================================
 #  X300s 充电管家 —— 控制入口
 #  用法：
-#    ctl.sh start | stop | status | nodes | dump | hist | diag | bundle | send
+#    ctl.sh start | stop | status | nodes | dump | hist | diag | bundle | send | watch
 #    ctl.sh mode 1|4|5|6|7    （1低温 4原厂 5无散热器 6自定义 7散热器满血）
 #    ctl.sh limit 0|50..100      （单次充电上限，0=关）
 #    ctl.sh pwr 15..90           （无散热器/自定义档功率上限 W）
@@ -20,11 +20,57 @@ esac
 ensure_conf
 
 use_help() {
-    echo "用法: ctl.sh {start|stop|status|nodes|dump|hist|diag|bundle|send|mode N|limit N|pwr N|set K V|release|log [n]}"
+    echo "用法: ctl.sh {start|stop|watch|status|nodes|dump|hist|diag|bundle|send|mode N|limit N|pwr N|set K V|release|log [n]}"
     echo "  mode: 1=低温 4=原厂 5=无散热器(40W/原厂温度墙) 6=自定义 7=散热器满血(90W)"
 }
 
+watch_alive() {
+    [ -f "$MBASE/x300s_charge.watch.pid" ] || return 1
+    _wa_p=$(cat "$MBASE/x300s_charge.watch.pid" 2>/dev/null)
+    isint "$_wa_p" || return 1
+    kill -0 "$_wa_p" 2>/dev/null || return 1
+    _wa_c=$(tr '\0' ' ' < "/proc/$_wa_p/cmdline" 2>/dev/null)
+    case "$_wa_c" in *watch.sh*) return 0 ;; esac
+    return 1
+}
+
+start_watch() {
+    if watch_alive; then
+        echo "看门狗已在运行 (pid $(cat "$MBASE/x300s_charge.watch.pid" 2>/dev/null))"
+        return 0
+    fi
+    rm -f "$MBASE/x300s_charge.watch.pid" 2>/dev/null
+    for _sw_m in setsid nohup plain; do
+        case "$_sw_m" in
+            setsid) command -v setsid >/dev/null 2>&1 || continue
+                setsid sh "$MODDIR/watch.sh" >/dev/null 2>&1 </dev/null & ;;
+            nohup)  command -v nohup >/dev/null 2>&1 || continue
+                nohup sh "$MODDIR/watch.sh" >/dev/null 2>&1 </dev/null & ;;
+            plain)  ( sh "$MODDIR/watch.sh" >/dev/null 2>&1 </dev/null & ) ;;
+        esac
+        _sw_i=0
+        while [ "$_sw_i" -lt 3 ] && ! watch_alive; do sleep 0.4; _sw_i=$(( _sw_i + 1 )); done
+        if watch_alive; then
+            echo "看门狗已启动 (pid $(cat "$MBASE/x300s_charge.watch.pid" 2>/dev/null))"
+            return 0
+        fi
+    done
+    echo "看门狗启动失败（守护仍可单独 start）"
+    return 1
+}
+
+stop_watch() {
+    if [ -f "$MBASE/x300s_charge.watch.pid" ]; then
+        _swp=$(cat "$MBASE/x300s_charge.watch.pid" 2>/dev/null)
+        if isint "$_swp" && kill -0 "$_swp" 2>/dev/null; then
+            kill "$_swp" 2>/dev/null
+        fi
+        rm -f "$MBASE/x300s_charge.watch.pid" 2>/dev/null
+    fi
+}
+
 start_daemon() {
+    rm -f "$MBASE/x300s_charge.stopped" 2>/dev/null
     if old_gt_running; then
         _sa_op=$(cat "$OLD_PIDF" 2>/dev/null)
         _sa_oc=$(tr '\0' ' ' < "/proc/$_sa_op/cmdline" 2>/dev/null)
@@ -93,6 +139,8 @@ daemon_trial() {
 }
 
 stop_daemon() {
+    touch "$MBASE/x300s_charge.stopped" 2>/dev/null
+    stop_watch
     _sd_pid=""
     [ -f "$PIDF" ] && _sd_pid=$(cat "$PIDF" 2>/dev/null)
     if isint "$_sd_pid" && kill -0 "$_sd_pid" 2>/dev/null; then
@@ -116,6 +164,11 @@ status_show() {
         echo "  守护: 运行中 (pid $(cat "$PIDF" 2>/dev/null))"
     else
         echo "  守护: 未运行"
+    fi
+    if watch_alive; then
+        echo "  看门狗: 运行中 (pid $(cat "$MBASE/x300s_charge.watch.pid" 2>/dev/null))"
+    else
+        echo "  看门狗: 未运行"
     fi
     load_conf
     _st_pwr=0
@@ -183,8 +236,16 @@ dump_kv() {
     echo "SINK_T3=$(conf_get SINK_T3 440)"
     echo "SINK_HARD_T=$(conf_get SINK_HARD_T 450)"
     echo "SINK_RESUME_T=$(conf_get SINK_RESUME_T 380)"
+    echo "SOFT_START=$(conf_get SOFT_START 0)"
+    echo "SOFT_A=$(conf_get SOFT_A 6000)"
+    echo "SOFT_T=$(conf_get SOFT_T 10)"
+    echo "TAIL_STEP=$(conf_get TAIL_STEP 1)"
+    echo "PRED_T=$(conf_get PRED_T 1)"
+    echo "IC_GUARD=$(conf_get IC_GUARD 1)"
+    echo "IC_HARD_T=$(conf_get IC_HARD_T 650)"
+    echo "IC_RESUME_T=$(conf_get IC_RESUME_T 580)"
     if [ -f "$SNAP" ]; then
-        for _dk_k in TIME PLUGGED SOC TEMP VM_MV PCT TIER TARGET_MA APPLIED_MA DIRECT STOP_BY MSG LIM_KIND STOP_KIND TEMP_SRC NOW_W10 PEAK_W10 AVG_W10; do
+        for _dk_k in TIME PLUGGED SOC TEMP IC_TEMP IC_SRC IC_GUARD SOFT_START TAIL_STEP PRED_T TAIL_PCT PRED_FLAG SOFT_FLAG VM_MV PCT TIER TARGET_MA APPLIED_MA DIRECT STOP_BY MSG LIM_KIND STOP_KIND TEMP_SRC NOW_W10 PEAK_W10 AVG_W10; do
             echo "S_$_dk_k=$(kv_file "$SNAP" "$_dk_k" 2>/dev/null)"
         done
     fi
@@ -207,6 +268,8 @@ diag_show() {
     echo "配置: $([ -s "$CONF" ] && echo 有 || echo 无)  快照: $([ -f "$SNAP" ] && echo 有 || echo 无)  记录: $([ -s "$HIST" ] && echo 有 || echo 无)"
     echo "== 守护 =="
     if daemon_alive; then echo "daemon_alive=1 pid=$(_d=$(cat "$PIDF" 2>/dev/null); echo "$_d")"; else echo "daemon_alive=0"; fi
+    if watch_alive; then echo "看门狗=1 pid=$(cat "$MBASE/x300s_charge.watch.pid" 2>/dev/null)"; else echo "看门狗=0"; fi
+    [ -f "$MBASE/x300s_charge.stopped" ] && echo "手动停止标记=有"
     if old_gt_running; then echo "旧版 iQOO 守护正在运行 pid=$(cat "$OLD_PIDF" 2>/dev/null)（会阻止本模块启动）"; else echo "旧版 iQOO 守护: 未检测到"; fi
     [ -f "$PIDF" ] && echo "pidfile=$(cat "$PIDF" 2>/dev/null)"
     [ -f "$OLD_PIDF" ] && echo "旧 pidfile=$(cat "$OLD_PIDF" 2>/dev/null) cmd=$(tr '\0' ' ' < "/proc/$(cat "$OLD_PIDF" 2>/dev/null)/cmdline" 2>/dev/null)"
@@ -220,7 +283,7 @@ diag_show() {
     echo "== 节点探测 =="
     if detect_nodes; then
         echo "电池=$N_BAT"
-        echo "插电信号=${N_ONLINE:-无} 温度=${N_TEMP_SRC:-无}"
+        echo "插电信号=${N_ONLINE:-无} 温度=${N_TEMP_SRC:-无} IC温度=${N_IC_SRC:-无}"
         echo "限流=$N_LIM_KIND ${N_LIM_UNIT:-} $N_LIM_PATH 原值=$N_LIM_ORIG"
         echo "停充=$N_STOP_KIND $N_STOP_PATH"
     else
@@ -229,6 +292,7 @@ diag_show() {
     echo "== 配置生效值 =="
     load_conf
     echo "MODE=$M_MODE EFF_PWR=${M_EFF_PWR}W EFF_MAX=${M_MAX}mA 阶梯=$M_T1/$M_T2/$M_T3 硬停=$M_HARD 恢复=$M_RESUME 上限=$M_LIMIT%"
+    echo "策略: 软启动=$M_SOFT($M_SOFT_A"mA"/${M_SOFT_T}s) 尾段阶梯=$M_TAIL 预测温控=$M_PRED IC护栏=$M_IC_GUARD($M_IC_HARD/$M_IC_RESUME)"
     if ! daemon_alive; then
         echo "== 前台试跑 1 拍（守护未运行才会跑；结束自动还原）=="
         daemon_trial
@@ -394,6 +458,16 @@ set_key() {
             if [ "$_sk_v" != "0" ]; then
                 check_range "$_sk_v" 50 100 || { echo "SOC_LIMIT 只能是 0 或 50~100"; return 1; }
             fi ;;
+        SOFT_START|TAIL_STEP|PRED_T|IC_GUARD)
+            case "$_sk_v" in 0|1) ;; *) echo "$_sk_k 只能是 0 或 1"; return 1 ;; esac ;;
+        SOFT_A)
+            check_range "$_sk_v" 2000 20000 || { echo "SOFT_A 需在 2000~20000"; return 1; } ;;
+        SOFT_T)
+            check_range "$_sk_v" 0 120 || { echo "SOFT_T 需在 0~120"; return 1; } ;;
+        IC_HARD_T)
+            check_range "$_sk_v" 450 950 || { echo "IC_HARD_T 需在 45.0~95.0℃"; return 1; } ;;
+        IC_RESUME_T)
+            check_range "$_sk_v" 350 900 || { echo "IC_RESUME_T 需在 35.0~90.0℃"; return 1; } ;;
         SEND_URL)
             if [ -n "$_sk_v" ]; then
                 case "$_sk_v" in
@@ -405,7 +479,7 @@ set_key() {
                 esac
             fi ;;
         *)
-            echo "不支持的键：$_sk_k（可用：MODE PWR_W LOW_PWR_W MAX_MA T1 T2 T3 HARD_T RESUME_T SOC_LIMIT SINK_PWR_W SINK_MAX_MA SINK_T1 SINK_T2 SINK_T3 SINK_HARD_T SINK_RESUME_T）"
+            echo "不支持的键：$_sk_k（可用：MODE PWR_W LOW_PWR_W MAX_MA T1 T2 T3 HARD_T RESUME_T SOC_LIMIT SINK_PWR_W SINK_MAX_MA SINK_T1 SINK_T2 SINK_T3 SINK_HARD_T SINK_RESUME_T SOFT_START SOFT_A SOFT_T TAIL_STEP PRED_T IC_GUARD IC_HARD_T IC_RESUME_T SEND_URL）"
             return 1 ;;
     esac
     conf_set "$_sk_k" "$_sk_v" || { echo "写入配置失败"; return 1; }
@@ -418,6 +492,7 @@ shift 2>/dev/null
 
 case "$CMD" in
     start) start_daemon ;;
+    watch) start_watch ;;
     stop) stop_daemon ;;
     status) status_show ;;
     dump) dump_kv ;;

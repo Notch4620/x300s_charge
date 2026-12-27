@@ -73,6 +73,11 @@
   .row.sink input[type=range]{accent-color:#ff8a3d}
   .row.sink button{background:#ff8a3d; color:#1a0e04}
   .switch{display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--dim); margin-top:6px}
+  .switch.sw-row{align-items:flex-start; padding:7px 0; border-top:1px solid var(--line); margin-top:0; line-height:1.5; cursor:pointer}
+  .switch.sw-row:first-of-type{border-top:0; padding-top:2px}
+  .switch.sw-row input{margin-top:3px; accent-color:var(--accent); width:16px; height:16px; flex:0 0 auto}
+  .switch.sw-row b{color:var(--txt); font-weight:600}
+  .switch.sw-row em{font-style:normal; color:var(--accent)}
   /* 底部按钮 */
   .acts{display:grid; grid-template-columns:repeat(auto-fit,minmax(84px,1fr)); gap:8px}
   .acts button{background:var(--card2); border:1px solid var(--line); color:var(--txt); border-radius:11px;
@@ -118,6 +123,7 @@
     <div>
       <h1>X300s 充电管家</h1>
       <div class="sub">vivo X300s · V2548A · 45℃ 硬停墙</div>
+      <div class="sub" id="brInf">执行桥：探测中…</div>
     </div>
     <span id="pill" class="pill"><i class="dot"></i><span id="pillTxt">读取中…</span></span>
   </header>
@@ -178,6 +184,10 @@
       <span>功率上限 <em id="vPwr">—</em> · 电流封顶 <em id="vMax">—</em></span>
       <span>更新时间 <em id="vTime">—</em></span>
     </div>
+    <div class="msg">
+      <span>IC 温度：<em id="vIc">—</em> · 尾段档：<em id="vTail">—</em></span>
+      <span id="vFlags">—</span>
+    </div>
   </div>
 
   <div class="card">
@@ -201,6 +211,14 @@
       <div><span>最高温度</span><b id="stTmax">—</b><small id="stTmaxSub"></small></div>
       <div><span>电量变化</span><b id="stSoc">—</b><small id="stSocSub"></small></div>
     </div>
+  </div>
+
+  <div class="card">
+    <h2>进阶策略（参考 ChargeBoost，默认温和）</h2>
+    <label class="switch sw-row"><input type="checkbox" id="cSoft"> <span><b>插线软启动</b>：刚插电前 <em id="softDesc">10</em> 秒先压到 <em id="softADesc">6.0A</em>，站稳协议再拉满</span></label>
+    <label class="switch sw-row"><input type="checkbox" id="cTail"> <span><b>SOC 尾段阶梯</b>：无散热器档 70/74/78% 后逐级降到 80/60/40%（满血档不生效）</span></label>
+    <label class="switch sw-row"><input type="checkbox" id="cPred"> <span><b>预测式温控</b>：按最近温升斜率提前一拍降档（只降不升）</span></label>
+    <label class="switch sw-row"><input type="checkbox" id="cIc"> <span><b>充电 IC 温度护栏</b>：探测到 IC 温感时 ≥<em id="icHardDesc">65.0</em>℃ 停充，≤<em id="icResDesc">58.0</em>℃ 恢复</span></label>
   </div>
 
   <div class="card">
@@ -254,7 +272,8 @@
 (function(){
   'use strict';
   var CTL = '/data/adb/modules/x300s_charge/ctl.sh';
-  var st = {}, hasKsu = false, busy = false, timer = null, hist = [];
+  var st = {}, busy = false, timer = null, hist = [];
+  var BR = null, BR_LOG = [], BR_TRIED = [];
 
   function $(id){ return document.getElementById(id); }
   function toast(m){
@@ -266,23 +285,109 @@
     if (!m){ b.className = 'banner'; b.textContent = ''; return; }
     b.textContent = m; b.className = 'banner show';
   }
-  async function sh(cmd){
-    if (window.ksu && typeof window.ksu.exec === 'function'){
-      hasKsu = true;
-      var r = await window.ksu.exec(cmd);
-      var code = 0;
-      if (r && typeof r === 'object'){
-        if (r.errno !== undefined && r.errno !== null) code = r.errno;
-        else if (r.code !== undefined && r.code !== null) code = r.code;
-        else if (r.exitCode !== undefined && r.exitCode !== null) code = r.exitCode;
-      }
-      return { code: code,
-               out: (r && (r.stdout || r.output || '')) || '', err: (r && r.stderr) || '' };
-    }
-    throw new Error('NO_KSU');
+  // ---------------- root 执行桥（参考 ChargeBoost：多桥接 + 多签名逐个探测） ----------------
+  // KernelSU / KernelSU Next / SukiSU：window.ksu（exec 可能要求 (cmd, options, cb) 或 (cmd, cb) 或 (cmd)）
+  // WebUI X：$webui / $webuiX / webuiX / WebUIBridge / webui    MMRL：$mmrl    APatch：apatch    其他：kernelsu / magisk
+  function normRes(r){
+    if (r === null || r === undefined) return { code: 0, out: '', err: '' };
+    if (typeof r === 'string') return { code: 0, out: r, err: '' };
+    if (typeof r !== 'object') return { code: 0, out: String(r), err: '' };
+    var code = 0, c;
+    if (r.errno !== undefined && r.errno !== null) c = r.errno;
+    else if (r.code !== undefined && r.code !== null) c = r.code;
+    else if (r.exitCode !== undefined && r.exitCode !== null) c = r.exitCode;
+    else if (typeof r.ok === 'boolean') c = r.ok ? 0 : 1;
+    if (typeof c === 'boolean') c = c ? 0 : 1;
+    if (c !== undefined && c !== null && !isNaN(Number(c))) code = Number(c);
+    var out = r.stdout;
+    if (out === undefined || out === null) out = r.output;
+    if (out === undefined || out === null) out = '';
+    var err = r.stderr;
+    if (err === undefined || err === null) err = '';
+    return { code: code, out: String(out), err: String(err) };
   }
-  async function ctl(args){
-    return sh('sh ' + CTL + ' ' + args);
+  function normCb(a, b, c){
+    if (a && typeof a === 'object') return normRes(a);
+    if (typeof a === 'number' || a === null || a === undefined) return { code: Number(a) || 0, out: b == null ? '' : String(b), err: c == null ? '' : String(c) };
+    if (typeof a === 'boolean') return { code: a ? 0 : 1, out: b == null ? '' : String(b), err: c == null ? '' : String(c) };
+    if (typeof a === 'string') return { code: 0, out: a, err: '' };
+    return normRes(a);
+  }
+  function mkRunner(obj, style){
+    return function(cmd, ms){
+      return new Promise(function(resolve){
+        var done = false, h = null;
+        function fin(r){ if (done) return; done = true; if (h) clearTimeout(h); resolve(r); }
+        h = setTimeout(function(){ fin({ code: -2, out: '', err: '执行超时' }); }, (ms || 12000) + 800);
+        try{
+          var cb = function(){
+            var r = normCb.apply(null, arguments);
+            // 回调里 code 为 0 但空输出也接受（命令本身成功）
+            fin(r);
+          };
+          var ret;
+          if (style === 3) ret = obj.exec(cmd, {}, cb);
+          else if (style === 2) ret = obj.exec(cmd, cb);
+          else ret = obj.exec(cmd);
+          if (ret && typeof ret.then === 'function'){
+            ret.then(function(v){
+              if (done) return;
+              if (typeof v === 'string') fin({ code: 0, out: v, err: '' });
+              else if (v && typeof v === 'object' && (v.errno !== undefined || v.code !== undefined || v.exitCode !== undefined || v.stdout !== undefined || v.output !== undefined || v.stderr !== undefined || v.ok !== undefined)) fin(normRes(v));
+              else if (v === undefined || v === null) { /* 等回调 */ }
+              else fin(normRes(v));
+            }, function(e){ fin({ code: -1, out: '', err: String((e && e.message) || e) }); });
+          } else if (ret !== undefined && ret !== null && style === 1){
+            fin(normRes(ret));
+          } else if (typeof ret === 'string'){
+            fin({ code: 0, out: ret, err: '' });
+          } else if (ret && typeof ret === 'object' && (ret.errno !== undefined || ret.stdout !== undefined || ret.code !== undefined || ret.output !== undefined)){
+            fin(normRes(ret));
+          }
+          // 否则：等待回调或 Promise
+        }catch(e){ fin({ code: -1, out: '', err: String((e && e.message) || e) }); }
+      });
+    };
+  }
+  async function probeBridges(){
+    var cands = [
+      ['KernelSU', window.ksu, 3], ['WebUI X', window.$webui, 2], ['WebUI X', window.$webuiX, 2],
+      ['WebUI X', window.webuiX, 2], ['WebUI X', window.WebUIBridge, 2], ['WebUI X', window.webui, 2],
+      ['MMRL', window.$mmrl, 2], ['APatch', window.apatch, 2], ['KernelSU', window.kernelsu, 3],
+      ['Magisk', window.magisk, 2]
+    ];
+    var seen = [], list = [], i;
+    for (i = 0; i < cands.length; i++){
+      var nm = cands[i][0], ob = cands[i][1], stl = cands[i][2];
+      if (!ob || typeof ob.exec !== 'function' || seen.indexOf(ob) >= 0) continue;
+      seen.push(ob); list.push({ name: nm, obj: ob, style: stl });
+    }
+    BR_TRIED = [];
+    if (!list.length){ BR_LOG = ['页面里没有发现 ksu / $webui / $mmrl / apatch 等 root 桥接对象']; return null; }
+    for (i = 0; i < list.length; i++){
+      var c = list[i], styles = c.style === 3 ? [3, 2, 1] : [2, 3, 1], j;
+      for (j = 0; j < styles.length; j++){
+        var stl2 = styles[j], run = mkRunner(c.obj, stl2);
+        var pr = await run('echo X3OK', 900);
+        BR_TRIED.push(c.name + '/style' + stl2 + ' errno=' + pr.code + ' out=' + String(pr.out).slice(0, 30));
+        if (pr.code === 0 && String(pr.out).indexOf('X3OK') >= 0){
+          BR_LOG = ['桥接: ' + c.name + ' (style' + stl2 + ')'];
+          return { name: c.name, style: stl2, runner: run };
+        }
+      }
+    }
+    BR_LOG = ['检测到候选桥但探测全部失败：'].concat(BR_TRIED);
+    return null;
+  }
+  async function sh(cmd, ms){
+    if (!BR) throw new Error('NO_BRIDGE');
+    return BR.runner(cmd, ms || 12000);
+  }
+  async function ctl(args, ms){
+    return sh('sh ' + CTL + ' ' + args, ms || 12000);
+  }
+  function bridgeDesc(){
+    return BR ? (BR.name + ' · style' + BR.style) : '未连接';
   }
   function num(v){ var n = parseFloat(v); return isNaN(n) ? null : n; }
   function fmtC(v){ var n = num(v); return n === null ? '—' : (n / 10).toFixed(1); }
@@ -500,6 +605,16 @@
     if (busy) return;
     busy = true;
     try{
+      if (!BR){
+        BR = await probeBridges();
+        if (!BR){
+          showBridgeFail();
+          busy = false;
+          return;
+        }
+        setText('brInf', '执行桥：' + bridgeDesc());
+        banner('');
+      }
       var r = await ctl('dump');
       if (r.code !== 0) throw new Error(r.err || r.out || ('exit ' + r.code));
       st = parseDump(r.out);
@@ -520,13 +635,21 @@
         setHint('');
       }
     }catch(e){
-      if (e && e.message === 'NO_KSU'){
-        banner('请在 KernelSU 管理器的「模块」页面里打开本 WebUI（需要 root 权限执行命令）。');
+      if (e && e.message === 'NO_BRIDGE'){
+        showBridgeFail();
       } else {
         banner('读取状态失败：' + (e && e.message ? e.message : e));
       }
     }
     busy = false;
+  }
+  function showBridgeFail(){
+    var msg = '拿不到 root 执行桥：请用 KernelSU / KernelSU Next / SukiSU / WebUI X / APatch 管理器里的 WebUI 入口打开本页（不要用浏览器直接开 html）。';
+    banner(msg);
+    setText('pillTxt', '无执行桥');
+    $('pill').className = 'pill';
+    setText('brInf', '执行桥：未连接');
+    setHint('桥接探测失败：' + (BR_LOG.length ? BR_LOG.join(' ; ') : '无候选桥接对象') + ' —— 点「诊断」可复制这段信息。');
   }
 
   var touched = {};
@@ -597,6 +720,24 @@
     setText('vPwr', (st.EFF_PWR || '0') + 'W');
     setText('vMax', (st.EFF_MAX || '0') + 'mA');
     setText('vTime', (st.S_TIME || '—').replace(/^\d{4}-/, ''));
+    var ic = num(st.S_IC_TEMP);
+    if (st.S_TEMP !== undefined && !(ic !== null && ic > 0)) ic = null;
+    setText('vIc', ic === null ? (st.S_IC_GUARD === '1' && !st.S_IC_SRC ? '无节点' : '—') : (fmtC(ic) + '℃'));
+    $('vIc').style.color = (ic !== null && num(st.S_IC_HARD) && ic >= num(st.S_IC_HARD)) ? '#ef5b5b' : '';
+    var tail = num(st.S_TAIL_PCT);
+    setText('vTail', (st.S_TAIL_PCT === undefined || st.S_TAIL_PCT === '') ? '—' : ((tail && tail < 100) ? (tail + '%') : '未触发'));
+    var fl = [];
+    if (st.S_SOFT_FLAG === '1') fl.push('软启动中');
+    if (st.S_PRED_FLAG === '1') fl.push('预测提前降档');
+    setText('vFlags', fl.length ? fl.join(' · ') : '无额外介入');
+    if (!touched.cSoft) $('cSoft').checked = (st.SOFT_START === '1');
+    if (!touched.cTail) $('cTail').checked = (st.TAIL_STEP === '1');
+    if (!touched.cPred) $('cPred').checked = (st.PRED_T === '1');
+    if (!touched.cIc) $('cIc').checked = (st.IC_GUARD === '1');
+    if (st.SOFT_T !== undefined) $('softDesc').textContent = st.SOFT_T;
+    if (st.SOFT_A !== undefined) $('softADesc').textContent = (num(st.SOFT_A) / 1000).toFixed(1) + 'A';
+    if (st.IC_HARD_T !== undefined) $('icHardDesc').textContent = fmtC(st.IC_HARD_T);
+    if (st.IC_RESUME_T !== undefined) $('icResDesc').textContent = fmtC(st.IC_RESUME_T);
 
     // 滑杆回填（未被用户拖动时才覆盖）
     setRange('sLim', st.SOC_LIMIT === '0' ? '100' : st.SOC_LIMIT, (st.SOC_LIMIT === '0' ? '关' : (st.SOC_LIMIT + '%')));
@@ -623,7 +764,7 @@
       await refresh();
       return true;
     }catch(e){
-      if (e && e.message === 'NO_KSU') banner('请在 KernelSU 管理器的「模块」页面里打开本 WebUI（需要 root 权限执行命令）。');
+      if (e && e.message === 'NO_BRIDGE'){ showBridgeFail(); toast('未连接到 root 执行桥'); }
       else toast('操作失败：' + (e && e.message ? e.message : e));
       return false;
     }
@@ -673,6 +814,16 @@
     });
   });
   $('noLim').addEventListener('change', function(){ touched.sLim = 1; });
+  [['cSoft', 'SOFT_START'], ['cTail', 'TAIL_STEP'], ['cPred', 'PRED_T'], ['cIc', 'IC_GUARD']].forEach(function(pair){
+    var el = $(pair[0]);
+    if (!el) return;
+    el.addEventListener('change', async function(){
+      touched[pair[0]] = 1;
+      var ok = await act('set ' + pair[1] + ' ' + (el.checked ? '1' : '0'), pair[1] + ' 已' + (el.checked ? '开' : '关'));
+      delete touched[pair[0]];
+      if (!ok) el.checked = !el.checked;
+    });
+  });
 
   // 守护按钮
   $('bStart').addEventListener('click', async function(){
@@ -693,7 +844,7 @@
       box.classList.toggle('show');
       if (box.classList.contains('show')) box.scrollTop = box.scrollHeight;
     }catch(e){
-      box.textContent = (e && e.message === 'NO_KSU') ? '需要在 KernelSU 管理器中打开' : ('读取失败：' + e);
+      box.textContent = (e && e.message === 'NO_BRIDGE') ? '未连接到 root 执行桥（请看顶部横幅提示）' : ('读取失败：' + e);
       box.classList.add('show');
     }
   });
@@ -702,11 +853,12 @@
     var box = $('logBox');
     try{
       var r = await ctl('diag');
-      box.textContent = ((r.out || '') + (r.err ? '\n[stderr]\n' + r.err : '')).trim() || '无输出';
+      var hdr = '==== WebUI 桥接 ====\n执行桥: ' + bridgeDesc() + '\n探测记录: ' + (BR_TRIED.length ? BR_TRIED.join(' | ') : (BR_LOG.join(' | ') || '无')) + '\n\n';
+      box.textContent = hdr + (((r.out || '') + (r.err ? '\n[stderr]\n' + r.err : '')).trim() || '无输出');
       box.classList.add('show');
       box.scrollTop = 0;
     }catch(e){
-      box.textContent = (e && e.message === 'NO_KSU') ? '需要在 KernelSU 管理器中打开' : ('诊断失败：' + e);
+      box.textContent = (e && e.message === 'NO_BRIDGE') ? '未连接到 root 执行桥（请看顶部横幅提示）' : ('诊断失败：' + e);
       box.classList.add('show');
     }
   });
@@ -717,7 +869,7 @@
     box.classList.add('show');
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     try{
-      var r = await ctl('send');
+      var r = await ctl('send', 45000);
       var out = ((r.out || '') + (r.err ? '\n' + r.err : '')).trim();
       box.textContent = out || ('无输出 (exit ' + r.code + ')');
       var m = out.match(/https?:\/\/[^\s'"<>]+/);
@@ -731,7 +883,7 @@
         toast(out.split(/\r?\n/).filter(function(x){ return x.trim(); })[0] || ('命令结束 (exit ' + r.code + ')'));
       }
     }catch(e){
-      box.textContent = (e && e.message === 'NO_KSU') ? '需要在 KernelSU 管理器中打开' : ('发送失败：' + e);
+      box.textContent = (e && e.message === 'NO_BRIDGE') ? '未连接到 root 执行桥（请看顶部横幅提示）' : ('发送失败：' + e);
       toast(box.textContent);
     }
   });

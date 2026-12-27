@@ -37,7 +37,9 @@ save_nodes
 log "启动：电池=$N_BAT 限流=$N_LIM_KIND($N_LIM_UNIT):$N_LIM_PATH 停充=$N_STOP_KIND:$N_STOP_PATH 温度=$N_TEMP_SRC"
 
 ST_DIRECT=0; ST_HARD=0; ST_BY=""; APPLIED=""
-S_MSG=""; S_SOC=""; S_TEMP=""; S_VM=""; S_UON=""; S_PWR=0; S_PCT=0; S_TIER=0; S_TGT=0
+S_MSG=""; S_SOC=""; S_TEMP=""; S_IC_TEMP=""; S_VM=""; S_UON=""; S_PWR=0; S_PCT=0; S_TIER=0; S_TGT=0
+S_TAIL=0; S_PRED=0; S_SOFT=0; S_IC_OK=0
+PLUG_T0=""; TEMP_PREV=""; _HB_T=$(date +%s)
 # 充电记录（单位 0.1W）：本次会话的实时/峰值/均值
 H_ACTIVE=0; H_N=0; H_SUM10=0; H_PEAK10=0; H_AVG10=0
 S_NOW10=0; S_PEAK10=0; S_AVG10=0
@@ -128,6 +130,16 @@ snap_write() {
         printf 'MODE=%s\n' "${M_MODE:-}"
         printf 'SOC=%s\n' "${S_SOC:-}"
         printf 'TEMP=%s\n' "${S_TEMP:-}"
+        printf 'IC_TEMP=%s\n' "${S_IC_TEMP:-}"
+        printf 'IC_SRC=%s\n' "${N_IC_SRC:-}"
+        printf 'IC_GUARD=%s\n' "${M_IC_GUARD:-0}"
+        printf 'IC_HARD=%s\n' "${M_IC_HARD:-0}"
+        printf 'SOFT_START=%s\n' "${M_SOFT:-0}"
+        printf 'TAIL_STEP=%s\n' "${M_TAIL:-0}"
+        printf 'PRED_T=%s\n' "${M_PRED:-0}"
+        printf 'TAIL_PCT=%s\n' "${S_TAIL:-0}"
+        printf 'PRED_FLAG=%s\n' "${S_PRED:-0}"
+        printf 'SOFT_FLAG=%s\n' "${S_SOFT:-0}"
         printf 'VM_MV=%s\n' "${S_VM:-}"
         printf 'POWER_W=%s\n' "${S_PWR:-0}"
         printf 'NOW_W10=%s\n' "${S_NOW10:-0}"
@@ -182,8 +194,8 @@ ensure_stop_alive() {
         _es_ok=0
         case "$N_STOP_KIND" in
             keep)
-                # 温度停充时把保持电量跟着当前 SOC 走，避免电量略降时被补电脉冲
-                if [ "$ST_BY" = "temp" ] && [ "$(rd "$N_STOP_PATH/force_val")" != "$S_SOC" ]; then
+                # 温度/IC 停充时把保持电量跟着当前 SOC 走，避免电量略降时被补电脉冲
+                if [ "$ST_BY" != "soc" ] && [ "$(rd "$N_STOP_PATH/force_val")" != "$S_SOC" ]; then
                     echo "$S_SOC" > "$N_STOP_PATH/force_val" 2>/dev/null
                 fi
                 [ "$(rd "$N_STOP_PATH/force_active")" = "1" ] && _es_ok=1 ;;
@@ -210,14 +222,17 @@ tick() {
     ensure_conf
     load_conf
     S_MSG=""; S_TGT=0; S_PCT=0; S_TIER=0; S_PWR=0
+    S_TAIL=0; S_PRED=0; S_SOFT=0
     S_SOC=$(read_soc)
     S_TEMP=$(read_temp)
+    S_IC_TEMP=$(read_ic_temp)
     S_VM=$(read_vm)
     S_UON=$(read_uon)
 
     # 原厂档：完全放手
     if [ "$M_MODE" = "4" ]; then
         release_control
+        TEMP_PREV=""; PLUG_T0=""
         S_MSG="原厂档：不干预"
         snap_write
         return 0
@@ -226,10 +241,12 @@ tick() {
     # 未插电：放手
     if [ "$S_UON" != "1" ]; then
         release_control
+        PLUG_T0=""; TEMP_PREV=""
         S_MSG="未插电"
         snap_write
         return 0
     fi
+    [ -n "$PLUG_T0" ] || PLUG_T0=$(date +%s)
 
     # 读数无效：不赌，交回原厂
     if [ -z "$S_SOC" ] || [ -z "$S_TEMP" ]; then
@@ -248,21 +265,41 @@ tick() {
         return 0
     fi
 
+    # IC 温度读数（有节点且护栏开启才参与）
+    S_IC_OK=0
+    if [ "$M_IC_GUARD" = "1" ] && [ -n "$S_IC_TEMP" ]; then S_IC_OK=1; fi
+
     # 停充保持中：满足恢复条件才放开
     if [ "$ST_DIRECT" = "1" ]; then
-        if [ "$ST_BY" = "temp" ] && [ "$S_TEMP" -le "$M_RESUME" ]; then
-            release_control
-            S_MSG="温度回落到 ${S_TEMP}，恢复充电"
-            log "温度回落到 ${S_TEMP}，恢复充电"
-            snap_write
-            return 0
-        fi
-        if [ "$ST_BY" = "soc" ] && { [ "$M_LIMIT" = "0" ] || [ "$S_SOC" -lt "$M_LIMIT" ]; }; then
-            release_control
-            S_MSG="电量低于上限/上限已关，恢复充电"
-            log "电量 ${S_SOC}% 已低于上限或上限关闭，恢复充电"
-            snap_write
-            return 0
+        if [ "$ST_BY" = "temp" ]; then
+            if [ "$S_TEMP" -le "$M_RESUME" ]; then
+                if [ "$S_IC_OK" = "1" ] && [ "$S_IC_TEMP" -ge "$M_IC_HARD" ]; then
+                    ST_BY=ic
+                    log "电池温度已回落，但 IC 温度 ${S_IC_TEMP} 仍 ≥ ${M_IC_HARD}，继续停充"
+                else
+                    release_control
+                    S_MSG="温度回落到 ${S_TEMP}，恢复充电"
+                    log "温度回落到 ${S_TEMP}，恢复充电"
+                    snap_write
+                    return 0
+                fi
+            fi
+        elif [ "$ST_BY" = "ic" ]; then
+            if { [ "$S_IC_OK" != "1" ] || [ "$S_IC_TEMP" -le "$M_IC_RESUME" ]; } && [ "$S_TEMP" -le "$M_HARD" ]; then
+                release_control
+                S_MSG="IC 温度回落到 ${S_IC_TEMP:-?}，恢复充电"
+                log "IC 温度回落到 ${S_IC_TEMP:-?}，恢复充电"
+                snap_write
+                return 0
+            fi
+        elif [ "$ST_BY" = "soc" ]; then
+            if [ "$M_LIMIT" = "0" ] || [ "$S_SOC" -lt "$M_LIMIT" ]; then
+                release_control
+                S_MSG="电量低于上限/上限已关，恢复充电"
+                log "电量 ${S_SOC}% 已低于上限或上限关闭，恢复充电"
+                snap_write
+                return 0
+            fi
         fi
         ensure_stop_alive
         S_MSG="停充中[$ST_BY]"
@@ -270,32 +307,76 @@ tick() {
         return 0
     fi
 
-    # 硬停温度
+    # 硬停温度（电池）
     if [ "$S_TEMP" -ge "$M_HARD" ]; then
         log "温度 ${S_TEMP} ≥ 硬停 ${M_HARD}，停充降温"
         do_stop "$S_SOC" temp
         S_MSG="温度过高，停充降温"
+        TEMP_PREV=$S_TEMP
+        snap_write
+        return 0
+    fi
+    # 硬停温度（充电 IC/主板，探测到节点才启用）
+    if [ "$S_IC_OK" = "1" ] && [ "$S_IC_TEMP" -ge "$M_IC_HARD" ]; then
+        log "IC 温度 ${S_IC_TEMP} ≥ 硬停 ${M_IC_HARD}，停充降温"
+        do_stop "$S_SOC" ic
+        S_MSG="IC 温度过高，停充降温"
+        TEMP_PREV=$S_TEMP
         snap_write
         return 0
     fi
 
-    # 温度阶梯降流
+    # 温度阶梯降流（含可选的预测式温控：按最近温升提前一拍降档，只降不升）
     if [ "$S_TEMP" -ge "$M_T3" ]; then
-        S_PCT=45; S_TIER=3
+        _tk_actpct=45; S_PCT=45; S_TIER=3
     elif [ "$S_TEMP" -ge "$M_T2" ]; then
-        S_PCT=65; S_TIER=2
+        _tk_actpct=65; S_PCT=65; S_TIER=2
     elif [ "$S_TEMP" -ge "$M_T1" ]; then
-        S_PCT=85; S_TIER=1
+        _tk_actpct=85; S_PCT=85; S_TIER=1
     else
-        S_PCT=100; S_TIER=0
+        _tk_actpct=100; S_PCT=100; S_TIER=0
     fi
+    if [ "$M_PRED" = "1" ] && [ -n "$TEMP_PREV" ] && [ "$S_TEMP" -gt "$TEMP_PREV" ] && [ "$S_PCT" -gt 45 ]; then
+        _tk_slope=$(( S_TEMP - TEMP_PREV ))
+        [ "$_tk_slope" -gt 15 ] && _tk_slope=15
+        _tk_proj=$(( S_TEMP + _tk_slope ))
+        if [ "$_tk_proj" -ge "$M_T3" ]; then
+            S_PCT=45; S_TIER=3
+        elif [ "$_tk_proj" -ge "$M_T2" ] && [ "$_tk_actpct" -gt 65 ]; then
+            S_PCT=65; S_TIER=2
+        elif [ "$_tk_proj" -ge "$M_T1" ] && [ "$_tk_actpct" -gt 85 ]; then
+            S_PCT=85; S_TIER=1
+        fi
+        if [ "$S_PCT" -lt "$_tk_actpct" ]; then S_PRED=1; fi
+    fi
+
+    # SOC 尾段阶梯（无散热器/自定义档；满血档保持满功率直到充电上限）
+    case "$M_MODE" in 5|6)
+        if [ "$M_TAIL" = "1" ] && [ -n "$S_SOC" ]; then
+            if [ "$S_SOC" -ge 78 ]; then S_TAIL=40
+            elif [ "$S_SOC" -ge 74 ]; then S_TAIL=60
+            elif [ "$S_SOC" -ge 70 ]; then S_TAIL=80
+            else S_TAIL=100
+            fi
+            if [ "$S_TAIL" -lt "$S_PCT" ]; then S_PCT=$S_TAIL; fi
+        fi ;;
+    esac
 
     S_PWR=$M_EFF_PWR
     _tk_ma=$(( S_PWR * 1000000 / S_VM ))
     _tk_tgt=$(( _tk_ma * S_PCT / 100 ))
     [ "$_tk_tgt" -gt "$M_MAX" ] && _tk_tgt=$M_MAX
     [ "$_tk_tgt" -lt 500 ] && _tk_tgt=500
+
+    # 插线软启动：前 SOFT_T 秒先压低电流站稳握手
+    if [ "$M_SOFT" = "1" ] && [ "$M_SOFT_T" -gt 0 ] && [ -n "$PLUG_T0" ]; then
+        _tk_el=$(( $(date +%s) - PLUG_T0 ))
+        if [ "$_tk_el" -ge 0 ] && [ "$_tk_el" -lt "$M_SOFT_T" ] && [ "$_tk_tgt" -gt "$M_SOFT_A" ]; then
+            _tk_tgt=$M_SOFT_A; S_SOFT=1
+        fi
+    fi
     S_TGT=$_tk_tgt
+    TEMP_PREV=$S_TEMP
 
     if [ "$N_LIM_KIND" = "none" ]; then
         S_MSG="无可用限流节点，仅监测"
@@ -306,6 +387,8 @@ tick() {
 
     if limit_apply "$S_TGT"; then
         S_MSG="控流 ${S_PWR}W ${S_PCT}%"
+        [ "$S_SOFT" = "1" ] && S_MSG="$S_MSG · 软启动"
+        [ "$S_PRED" = "1" ] && S_MSG="$S_MSG · 预测提前降档"
     else
         log "限流写入失败/回读不一致（$N_LIM_PATH），交回原厂"
         release_control
@@ -333,6 +416,12 @@ while :; do
     tick
     record_sample
     snap_write
+    # 心跳日志：充电时每 60 秒一行完整状态（参考 ChargeBoost）
+    _hb_now=$(date +%s)
+    if [ "$S_UON" = "1" ] && [ -n "$S_SOC" ] && [ $(( _hb_now - _HB_T )) -ge 60 ]; then
+        log "心跳: SOC=${S_SOC}% 温度=${S_TEMP} IC=${S_IC_TEMP:-无} 目标=${S_TGT}mA 实发=${APPLIED:-0}mA 档=${S_PCT}% 状态=${S_MSG}"
+        _HB_T=$_hb_now
+    fi
     if [ "$TICKS" -gt 0 ]; then
         TICKS=$(( TICKS - 1 ))
         [ "$TICKS" -le 0 ] && break

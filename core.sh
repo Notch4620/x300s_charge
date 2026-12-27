@@ -25,8 +25,8 @@ OLD_PIDF=${X3_OLD_PIDF:-/data/adb/iqoo_gt.pid}
 log() {
     echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG" 2>/dev/null
     _lz=$(wc -c < "$LOG" 2>/dev/null)
-    if [ "${_lz:-0}" -gt 65536 ]; then
-        tail -n 300 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG" 2>/dev/null
+    if [ "${_lz:-0}" -gt 262144 ]; then
+        tail -n 1000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG" 2>/dev/null
     fi
 }
 
@@ -102,6 +102,19 @@ SINK_RESUME_T=380
 SOC_LIMIT=80
 # 自定义日志上传地址（POST 文本原文，返回 URL；留空=自动用 paste.rs / termbin 等公共粘贴站）
 SEND_URL=
+# ---- 进阶策略（参考 ChargeBoost：默认值尽量温和，不影响上面两档主策略） ----
+# 插线软启动：刚插电前 SOFT_T 秒只给 SOFT_A(mA)，先站稳协议再拉满（1=开 0=关；默认关）
+SOFT_START=0
+SOFT_A=6000
+SOFT_T=10
+# SOC 尾段阶梯：无散热器/自定义档在 70/74/78% 后逐级降到 80/60/40%（防尾段高温；满血档不生效，1=开 0=关）
+TAIL_STEP=1
+# 预测式温控：按最近温升斜率提前一拍降档（只降不升，1=开 0=关）
+PRED_T=1
+# 充电 IC / 主板温度护栏：探测到充电 IC 温度节点才启用；≥IC_HARD_T 停充，≤IC_RESUME_T 恢复
+IC_GUARD=1
+IC_HARD_T=650
+IC_RESUME_T=580
 EOF
 }
 
@@ -209,6 +222,24 @@ load_conf() {
         if [ "$M_LIMIT" -lt 50 ] || [ "$M_LIMIT" -gt 100 ]; then M_LIMIT=80; fi
     fi
 
+    M_SOFT=$(conf_get SOFT_START 0); case "$M_SOFT" in 0|1) ;; *) M_SOFT=0 ;; esac
+    M_SOFT_A=$(conf_get SOFT_A 6000); isint "$M_SOFT_A" || M_SOFT_A=6000
+    [ "$M_SOFT_A" -lt 2000 ] && M_SOFT_A=2000
+    [ "$M_SOFT_A" -gt 20000 ] && M_SOFT_A=20000
+    M_SOFT_T=$(conf_get SOFT_T 10); isint "$M_SOFT_T" || M_SOFT_T=10
+    [ "$M_SOFT_T" -lt 0 ] && M_SOFT_T=0
+    [ "$M_SOFT_T" -gt 120 ] && M_SOFT_T=120
+    M_TAIL=$(conf_get TAIL_STEP 1); case "$M_TAIL" in 0|1) ;; *) M_TAIL=1 ;; esac
+    M_PRED=$(conf_get PRED_T 1); case "$M_PRED" in 0|1) ;; *) M_PRED=1 ;; esac
+    M_IC_GUARD=$(conf_get IC_GUARD 1); case "$M_IC_GUARD" in 0|1) ;; *) M_IC_GUARD=1 ;; esac
+    M_IC_HARD=$(conf_get IC_HARD_T 650); isint "$M_IC_HARD" || M_IC_HARD=650
+    [ "$M_IC_HARD" -lt 450 ] && M_IC_HARD=450
+    [ "$M_IC_HARD" -gt 950 ] && M_IC_HARD=950
+    M_IC_RESUME=$(conf_get IC_RESUME_T 580); isint "$M_IC_RESUME" || M_IC_RESUME=580
+    [ "$M_IC_RESUME" -lt 350 ] && M_IC_RESUME=350
+    [ "$M_IC_RESUME" -ge "$M_IC_HARD" ] && M_IC_RESUME=$(( M_IC_HARD - 50 ))
+    [ "$M_IC_RESUME" -lt 350 ] && M_IC_RESUME=350
+
     case "$M_MODE" in
         1) M_EFF_PWR=$M_LOW ;;
         5|6|7) M_EFF_PWR=$M_PWR ;;
@@ -252,6 +283,7 @@ detect_nodes() {
     N_LIM_KIND=none; N_LIM_PATH=""; N_LIM_UNIT=""; N_LIM_ORIG=""
     N_STOP_KIND=none; N_STOP_PATH=""
     N_TEMP=""; N_TEMP_SRC=""; N_VOLT=""; N_STATUS=""; N_ONLINE=""
+    N_IC_TEMP=""; N_IC_SRC=""
 
     for _dn_d in battery bms batt; do
         if [ -r "$SYS/class/power_supply/$_dn_d/capacity" ]; then
@@ -288,6 +320,18 @@ detect_nodes() {
             esac
         done
     fi
+
+    # 充电 IC/主板温度源（可选）：thermal_zone 类型带 charger/fchg/pmic/ic 字样的只读温感
+    for _dn_z in "$SYS"/class/thermal/thermal_zone*; do
+        [ -r "$_dn_z/type" ] || continue
+        _dn_ty=$(rd "$_dn_z/type")
+        case "$_dn_ty" in
+            *charger*|*CHARGER*|*fchg*|*FCHG*|*charge_ic*|*CHG_IC*|*pmic*|*PMIC*|*batt_ic*|*BATT_IC*)
+                if [ -n "$(norm_temp "$(rd "$_dn_z/temp")")" ]; then
+                    N_IC_TEMP="$_dn_z/temp"; N_IC_SRC="thermal:$_dn_ty"; break
+                fi ;;
+        esac
+    done
 
     # 限流节点：vivo DCHG_FCC > cms fchg_fcc_ma > cms cccm > battery cccm > battery ccc > charge_control_limit
     _dn_fcc="$SYS/kernel/debug/pmic-votable/DCHG_FCC"
@@ -334,6 +378,7 @@ LIM_ORIG=$N_LIM_ORIG
 STOP_KIND=$N_STOP_KIND
 STOP_PATH=$N_STOP_PATH
 TEMP_SRC=$N_TEMP_SRC
+IC_SRC=$N_IC_SRC
 BAT=$N_BAT
 EOF
     chmod 600 "$NODEF" 2>/dev/null
@@ -375,6 +420,13 @@ read_temp() {
     _rt=$(norm_temp "$(rd "$N_TEMP")")
     [ -n "$_rt" ] || return 1
     echo "$_rt"
+}
+
+read_ic_temp() {
+    [ -n "$N_IC_TEMP" ] || return 1
+    _rit=$(norm_temp "$(rd "$N_IC_TEMP")")
+    [ -n "$_rit" ] || return 1
+    echo "$_rit"
 }
 
 read_vm() {
