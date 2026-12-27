@@ -26,7 +26,9 @@ use_help() {
 
 start_daemon() {
     if old_gt_running; then
-        echo "检测到旧版 iQOO 充电模块正在运行，请先停用/卸载它（避免两个守护抢节点）"
+        _sa_op=$(cat "$OLD_PIDF" 2>/dev/null)
+        _sa_oc=$(tr '\0' ' ' < "/proc/$_sa_op/cmdline" 2>/dev/null)
+        echo "检测到旧版 iQOO 充电模块正在运行 (pid $_sa_op: $_sa_oc)，请先停用/卸载它（避免两个守护抢节点）"
         return 1
     fi
     if daemon_alive; then
@@ -34,21 +36,60 @@ start_daemon() {
         return 0
     fi
     rm -f "$PIDF" 2>/dev/null
-    if command -v setsid >/dev/null 2>&1; then
-        setsid sh "$MODDIR/daemon.sh" >/dev/null 2>&1 </dev/null &
-    elif command -v nohup >/dev/null 2>&1; then
-        nohup sh "$MODDIR/daemon.sh" >/dev/null 2>&1 </dev/null &
-    else
-        ( sh "$MODDIR/daemon.sh" >/dev/null 2>&1 </dev/null & )
-    fi
-    sleep 1
-    if daemon_alive; then
+    _sa_errf="$MBASE/x300s_charge.start.err"
+    _sa_ok=0
+    # 依次尝试 setsid → nohup → 裸后台，谁先活下来用谁（覆盖系统缺 setsid / 后台被挂起的情况）
+    for _sa_m in setsid nohup plain; do
+        : > "$_sa_errf" 2>/dev/null
+        case "$_sa_m" in
+            setsid)
+                command -v setsid >/dev/null 2>&1 || continue
+                setsid sh "$MODDIR/daemon.sh" >/dev/null 2>"$_sa_errf" </dev/null & ;;
+            nohup)
+                command -v nohup >/dev/null 2>&1 || continue
+                nohup sh "$MODDIR/daemon.sh" >/dev/null 2>"$_sa_errf" </dev/null & ;;
+            plain)
+                ( sh "$MODDIR/daemon.sh" >/dev/null 2>"$_sa_errf" </dev/null & ) ;;
+        esac
+        _sa_i=0
+        while [ "$_sa_i" -lt 3 ] && ! daemon_alive; do
+            sleep 0.5
+            _sa_i=$(( _sa_i + 1 ))
+        done
+        if daemon_alive; then _sa_ok=1; break; fi
+        [ -s "$_sa_errf" ] && _sa_err_keep=$_sa_errf.keep && cp -f "$_sa_errf" "$_sa_err_keep" 2>/dev/null
+    done
+    if [ "$_sa_ok" = "1" ]; then
         echo "守护已启动 (pid $(cat "$PIDF" 2>/dev/null))"
         return 0
     fi
+    if [ -n "${_sa_err_keep:-}" ] && [ -s "$_sa_err_keep" ]; then
+        cp -f "$_sa_err_keep" "$_sa_errf" 2>/dev/null
+    fi
     echo "启动失败，最近日志："
     tail -n 6 "$LOG" 2>/dev/null || echo "（没有日志：守护可能根本没跑起来）"
+    if [ -s "$_sa_errf" ]; then
+        echo "守护 stderr："
+        tail -n 8 "$_sa_errf"
+    fi
+    if sh -n "$MODDIR/daemon.sh" 2>&1; then
+        echo "daemon.sh 语法检查: OK"
+    fi
     return 1
+}
+
+# 在前台跑 1 拍，收集输出与退出码（诊断用；正常结束会自己还原节点）
+daemon_trial() {
+    _tr_out=""
+    if command -v timeout >/dev/null 2>&1; then
+        _tr_out=$(X3_TICKS=1 X3_SLEEP=0 timeout 15 sh "$MODDIR/daemon.sh" 2>&1)
+        _tr_rc=$?
+    else
+        _tr_out=$(X3_TICKS=1 X3_SLEEP=0 sh "$MODDIR/daemon.sh" 2>&1)
+        _tr_rc=$?
+    fi
+    echo "退出码=$_tr_rc"
+    printf '%s\n' "$_tr_out" | tail -n 15
 }
 
 stop_daemon() {
@@ -169,6 +210,11 @@ diag_show() {
     if old_gt_running; then echo "旧版 iQOO 守护正在运行 pid=$(cat "$OLD_PIDF" 2>/dev/null)（会阻止本模块启动）"; else echo "旧版 iQOO 守护: 未检测到"; fi
     [ -f "$PIDF" ] && echo "pidfile=$(cat "$PIDF" 2>/dev/null)"
     [ -f "$OLD_PIDF" ] && echo "旧 pidfile=$(cat "$OLD_PIDF" 2>/dev/null) cmd=$(tr '\0' ' ' < "/proc/$(cat "$OLD_PIDF" 2>/dev/null)/cmdline" 2>/dev/null)"
+    if sh -n "$MODDIR/daemon.sh" 2>&1; then echo "daemon.sh 语法检查: OK"; fi
+    if [ -s "$MBASE/x300s_charge.start.err" ]; then
+        echo "-- 上次启动 stderr --"
+        tail -n 8 "$MBASE/x300s_charge.start.err"
+    fi
     echo "== 最近日志 =="
     tail -n 12 "$LOG" 2>/dev/null || echo "（无日志）"
     echo "== 节点探测 =="
@@ -183,6 +229,10 @@ diag_show() {
     echo "== 配置生效值 =="
     load_conf
     echo "MODE=$M_MODE EFF_PWR=${M_EFF_PWR}W EFF_MAX=${M_MAX}mA 阶梯=$M_T1/$M_T2/$M_T3 硬停=$M_HARD 恢复=$M_RESUME 上限=$M_LIMIT%"
+    if ! daemon_alive; then
+        echo "== 前台试跑 1 拍（守护未运行才会跑；结束自动还原）=="
+        daemon_trial
+    fi
 }
 
 # ---------------- 诊断包 / 远程上传 ----------------

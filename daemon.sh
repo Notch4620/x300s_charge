@@ -17,7 +17,8 @@ log "daemon.sh 启动 (pid $$，MODDIR=$MODDIR)"
 # 与旧版 iQOO 充电模块互斥，避免两个守护抢同一批节点
 if old_gt_running; then
     _og_pid=$(cat "$OLD_PIDF" 2>/dev/null)
-    log "检测到旧版 iQOO 充电模块守护仍在运行(pid ${_og_pid:-?})，本模块退出；请先停用/卸载旧模块"
+    _og_cmd=$(tr '\0' ' ' < "/proc/$_og_pid/cmdline" 2>/dev/null)
+    log "检测到旧版 iQOO 充电模块守护仍在运行(pid ${_og_pid:-?} cmd=${_og_cmd:-?})，本模块退出；请先停用/卸载旧模块"
     exit 1
 fi
 if daemon_alive && [ "$(cat "$PIDF" 2>/dev/null)" != "$$" ]; then

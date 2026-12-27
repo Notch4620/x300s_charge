@@ -519,8 +519,11 @@ old_gt_running() {
     isint "$_og_p" || return 1
     kill -0 "$_og_p" 2>/dev/null || return 1
     _og_c=$(tr '\0' ' ' < "/proc/$_og_p/cmdline" 2>/dev/null)
+    # 只有 cmdline 确实带 iqoo 才算旧模块守护（避免 pid 被复用/别的模块 daemon.sh 误判）
     case "$_og_c" in
-        *daemon.sh*) return 0 ;;
+        *iqoo*)
+            case "$_og_c" in *x300s_charge*) return 1 ;; esac
+            return 0 ;;
     esac
     return 1
 }

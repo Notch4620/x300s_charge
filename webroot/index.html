@@ -270,8 +270,14 @@
     if (window.ksu && typeof window.ksu.exec === 'function'){
       hasKsu = true;
       var r = await window.ksu.exec(cmd);
-      return { code: (r && (r.errno !== undefined ? r.errno : 0)) || 0,
-               out: (r && r.stdout) || '', err: (r && r.stderr) || '' };
+      var code = 0;
+      if (r && typeof r === 'object'){
+        if (r.errno !== undefined && r.errno !== null) code = r.errno;
+        else if (r.code !== undefined && r.code !== null) code = r.code;
+        else if (r.exitCode !== undefined && r.exitCode !== null) code = r.exitCode;
+      }
+      return { code: code,
+               out: (r && (r.stdout || r.output || '')) || '', err: (r && r.stderr) || '' };
     }
     throw new Error('NO_KSU');
   }
@@ -603,8 +609,16 @@
   async function act(cmd, okMsg){
     try{
       var r = await ctl(cmd);
-      var txt = (r.out || r.err || '').trim().split(/\r?\n/).pop();
-      if (r.code !== 0){ toast(txt || '操作失败'); return false; }
+      var raw = ((r.out || '') + (r.err ? '\n' + r.err : '')).trim();
+      var lines = raw.split(/\r?\n/).filter(function(x){ return x.trim(); });
+      var txt = lines.length ? lines[lines.length - 1].trim() : '';
+      var fail = (r.code !== 0) || /失败|错误|不能|未找到|拒绝/.test(txt);
+      if (fail){
+        toast(txt || '操作失败');
+        if (raw){ var b0 = $('logBox'); b0.textContent = raw; b0.classList.add('show'); b0.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
+        await refresh();
+        return false;
+      }
       toast(txt || okMsg || '已生效');
       await refresh();
       return true;
@@ -699,17 +713,26 @@
   $('bSend').addEventListener('click', async function(){
     if (!window.confirm('将把诊断包（配置/日志/节点信息）上传到公共粘贴站（paste.rs、termbin 等）并生成链接，用于发给作者排查问题。继续上传吗？')) return;
     var box = $('logBox');
-    box.textContent = '正在上传诊断包…';
+    box.textContent = '正在上传诊断包（最多十几秒）…';
     box.classList.add('show');
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     try{
       var r = await ctl('send');
       var out = ((r.out || '') + (r.err ? '\n' + r.err : '')).trim();
       box.textContent = out || ('无输出 (exit ' + r.code + ')');
-      var first = out.split(/\r?\n/)[0] || '';
-      var m = out.match(/https?:\/\/[^\s]+/);
-      toast(m ? ('已生成链接：' + m[0]) : (r.code === 0 ? '已上传' : '上传失败，已保存到手机，见下方路径'));
+      var m = out.match(/https?:\/\/[^\s'"<>]+/);
+      var sp = out.match(/诊断包已保存[:：]\s*(.+)/);
+      if (m){
+        toast('上传成功：' + m[0]);
+        try{ if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(m[0]); }catch(e2){}
+      } else if (sp){
+        toast('上传失败，诊断包已存到手机：' + sp[1].trim());
+      } else {
+        toast(out.split(/\r?\n/).filter(function(x){ return x.trim(); })[0] || ('命令结束 (exit ' + r.code + ')'));
+      }
     }catch(e){
       box.textContent = (e && e.message === 'NO_KSU') ? '需要在 KernelSU 管理器中打开' : ('发送失败：' + e);
+      toast(box.textContent);
     }
   });
   document.querySelectorAll('.cv-lg').forEach(function(b){
